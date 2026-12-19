@@ -61,11 +61,11 @@ sh qnap-auto-update.sh
 tail -n 50 auto-update.log
 ```
 
-需要 curl 和 jq，缺任一时改用 Python 3 标准库。均不可用则停机前退出。优先安装 sqlite3，缺失时依赖 cp -p 和 cmp。dry-run 仅使用临时锁及清单文件，不拉镜像、不改服务或持久状态。匿名解析最新索引及 amd64 子清单，对比运行镜像的 RepoDigests，必要时解析旧索引。相同则退出。没有可核对的仓库摘要时视为需要升级。
+有 curl 时依次选用 jq、Python（3 或 2.7）的 json 模块、awk 解析 GHCR 响应。没有 curl 时需要 Python 3。dry-run 仅使用临时锁及清单文件，不拉镜像、不改服务或持久状态。匿名解析最新索引及 amd64 子清单，对比运行镜像的 RepoDigests，必要时解析旧索引。相同则退出。没有可核对的仓库摘要时视为需要升级。
 
 首次在隔离副本演练。正式更新前确保足够空间、异机备份，暂停其他写库进程并隔离用户流量。脚本不操作 Tunnel，也不备份配置或 storage。单机升级期间服务短暂停止。
 
 - 运行日志在 auto-update.log，互斥目录为 .update.lock。异常断电后先确认没有任务运行并核实容器和数据库状态，再清理残锁。
-- backup/auto-update/时间戳/state 保存旧 ID、RepoDigests 和目标。停机后执行 SQLite .backup 及 integrity_check，缺少 sqlite3 时复制主库及存在的 WAL、SHM、journal 并逐字节比对，无法检查数据库逻辑完整性。备份或拉取失败重启原容器。升级成功后保留最近十份通过校验的快照。
+- backup/auto-update/时间戳/state 保存旧 ID、RepoDigests 和目标。停机后复制主库及存在的 WAL、SHM、journal 并逐字节比对。对副本执行 PRAGMA integrity_check，优先使用 sqlite3 命令，其次使用 Python（3 或 2.7）的 sqlite3 模块。两者均不可用时仅检查复制结果和主库非空。备份或拉取失败重启原容器。升级成功后保留最近十份通过校验的快照。
 - 120 秒窗口内连续三次检查镜像、running、零重启及本机 /server_settings.js 返回 200。失败则停新服务，把失败库及伴随文件移到 backup/quarantine/时间戳，恢复快照并以保留标签和 --pull never 重建、再次检查。回滚成功也返回非零。failed.digest 阻止重复尝试相同坏版本，确认修复后才手动清除。恢复失败时保持维护状态，检查日志与快照，禁止盲目重跑。
 - HTTP 检查无法确认账本余额。开放写入前核实交易数、余额和迁移日志。恢复写入后发现问题应先另存新库，人工核对新增交易，避免直接覆盖。确认维护窗口和外部写入控制后，可用 QNAP 持久化计划任务按本地时间每日运行，例如 `30 4 * * * /bin/sh /share/Container/ezbookkeeping/qnap-auto-update.sh`。
