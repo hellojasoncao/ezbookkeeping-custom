@@ -1,0 +1,162 @@
+name: ezbk sync and build
+'on':
+  schedule:
+    - cron: '15 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Stable tag (empty for latest)
+        type: string
+        required: false
+      force_build:
+        description: Rebuild existing version
+        type: boolean
+        default: false
+concurrency:
+  group: ezbk-release
+  cancel-in-progress: false
+permissions:
+  contents: read
+  packages: write
+  issues: write
+env:
+  IMAGE: ghcr.io/hellojasoncao/ezbookkeeping
+jobs:
+  release:
+    if: github.event_name == 'workflow_dispatch' || vars.EZBK_AUTO_SYNC == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - id: resolve
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          if [[ -z $REF ]]; then
+            url=$(curl -fsSL -o /dev/null -w '%{url_effective}' https://github.com/mayswind/ezbookkeeping/releases/latest)
+            REF=${url#https://github.com/mayswind/ezbookkeeping/releases/tag/}
+          fi
+          [[ $REF =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "tag=$REF" >> "$GITHUB_OUTPUT"
+          echo "VERSION=${REF#v}" >> "$GITHUB_ENV"
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+            curl -fsSL "https://api.github.com/repos/mayswind/ezbookkeeping/releases/tags/$REF" | jq -e '.draft == false and .prerelease == false' >/dev/null
+          fi
+      - id: checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: registry
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force_build }}
+        run: bash scripts/registry.sh check
+      - id: upstream
+        if: steps.registry.outputs.build == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: mayswind/ezbookkeeping
+          ref: refs/tags/${{ steps.resolve.outputs.tag }}
+          path: upstream
+          persist-credentials: false
+      - id: patch
+        if: steps.registry.outputs.build == 'true'
+        shell: bash
+        run: |
+          [[ $(jq -r .version upstream/package.json) == "$VERSION" ]]
+          while read -r file; do
+            [[ ! -e upstream/$file && ! -L upstream/$file ]] || { echo "conflict $file" > "$RUNNER_TEMP/conflicts"; exit 1; }
+          done < <(cd overlay && find src -type f)
+          cp -a overlay/. upstream/
+          cd upstream
+          git apply --check ../patches/foreground.patch 2>"$RUNNER_TEMP/conflicts" && git apply ../patches/foreground.patch || exit 1
+          git diff --check
+          diff -u <(printf '%s\n' src/stores/transaction.ts src/views/{desktop,mobile}/{HomePage,accounts/ListPage,transactions/ListPage}.vue | LC_ALL=C sort) <(git diff --name-only --diff-filter=M | LC_ALL=C sort)
+          [[ $(git diff --name-only | wc -l) == 7 ]]
+          node=$(awk 'tolower($NF)=="fe-builder" && $1=="FROM"{print $(NF-2)}' Dockerfile)
+          [[ $node =~ ^node:[a-zA-Z0-9._-]+$ ]]
+          echo "node=$node" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - id: buildx
+        if: steps.registry.outputs.build == 'true'
+        uses: docker/setup-buildx-action@v3
+      - id: base
+        if: steps.registry.outputs.build == 'true'
+        shell: bash
+        run: |
+          ref=mayswind/ezbookkeeping:$VERSION
+          docker buildx imagetools inspect --raw "$ref" > "$RUNNER_TEMP/base.json"
+          if jq -e '.manifests' "$RUNNER_TEMP/base.json" >/dev/null; then
+            digest=$(jq -er 'first(.manifests[] | select(.platform.os=="linux" and .platform.architecture=="amd64").digest)' "$RUNNER_TEMP/base.json")
+          else
+            digest=$(docker buildx imagetools inspect "$ref" | awk '$1=="Digest:" {print $2; exit}')
+          fi
+          [[ $digest =~ ^sha256:[a-f0-9]{64}$ ]]
+          echo "image=$ref@$digest" >> "$GITHUB_OUTPUT"
+      - id: build
+        if: steps.registry.outputs.build == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: upstream
+          file: Dockerfile.overlay
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ezbk:local
+          build-args: |
+            UPSTREAM_VERSION=${{ env.VERSION }}
+            BASE_IMAGE=${{ steps.base.outputs.image }}
+            NODE_IMAGE=${{ steps.patch.outputs.node }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ env.VERSION }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            upstream.commit=${{ steps.patch.outputs.sha }}
+      - id: smoke
+        if: steps.registry.outputs.build == 'true'
+        shell: bash
+        run: |
+          docker run -d --name smoke -p 127.0.0.1:18080:8080 ezbk:local
+          trap 'docker rm -fv smoke >/dev/null' EXIT
+          for i in {1..30}; do
+            if curl -fs -o /dev/null http://127.0.0.1:18080/; then break; fi
+            sleep 2
+          done
+          for path in / /server_settings.js /mobile /desktop; do
+            [[ $(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "http://127.0.0.1:18080$path") == 200 ]]
+          done
+          logs=$(docker logs smoke 2>&1)
+          if grep -Eiq 'fatal|panic:|segmentation fault' <<< "$logs"; then exit 1; fi
+      - id: publish
+        if: steps.registry.outputs.build == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          bash scripts/registry.sh publish
+      - if: failure()
+        uses: actions/github-script@v7
+        env:
+          STAGES: ${{ toJSON(steps) }}
+          TAG: ${{ steps.resolve.outputs.tag || 'detection' }}
+        with:
+          script: |
+            const {owner,repo}=context.repo
+            const title='[ezbk-sync] '+process.env.TAG
+            const stage=Object.entries(JSON.parse(process.env.STAGES)).find(([,s])=>s.outcome==='failure')?.[0] || 'unknown'
+            const fs=require('fs'), path=process.env.RUNNER_TEMP+'/conflicts'
+            const files=fs.existsSync(path) ? fs.readFileSync(path,'utf8').match(/src\/[\w./-]+\.(?:vue|ts)/g) : []
+            const summary={resolve:'版本解析或发布状态异常',registry:'镜像认证、清单或版本读取失败',patch:'源码版本、文件冲突或补丁检查失败',build:'前端校验或镜像构建失败',smoke:'HTTP 或容器日志检查失败',publish:'登录、推送或摘要校验失败'}
+            const body=[title,stage,summary[stage] || '步骤失败',(files||[]).join(' ').slice(0,500),context.serverUrl+'/'+owner+'/'+repo+'/actions/runs/'+context.runId].join('\n')
+            const issues=await github.paginate(github.rest.issues.listForRepo,{owner,repo,state:'open',per_page:100})
+            const existing=issues.find(i=>!i.pull_request && i.title===title)
+            if(existing) await github.rest.issues.createComment({owner,repo,issue_number:existing.number,body})
+            else await github.rest.issues.create({owner,repo,title,body})
+      - if: failure()
+        continue-on-error: true
+        env:
+          BARK: ${{ secrets.BARK_PUSH_URL }}
+          TAG: ${{ steps.resolve.outputs.tag || 'detection' }}
+        run: |
+          if [[ -n $BARK ]]; then
+            curl -fs --max-time 12 -o /dev/null --data-urlencode "title=ezbk-sync $TAG" --data-urlencode "body=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --data-urlencode level=passive "$BARK" 2>/dev/null || true
+          fi

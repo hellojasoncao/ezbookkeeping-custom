@@ -1,0 +1,17 @@
+ARG UPSTREAM_VERSION=2.2.0
+ARG BASE_IMAGE=mayswind/ezbookkeeping:${UPSTREAM_VERSION}
+ARG NODE_IMAGE=node:26.13.1-alpine3.24
+FROM ${NODE_IMAGE} AS fe-builder
+ARG BUILD_NODE_OPTIONS=--max-old-space-size=6144
+ENV RELEASE_BUILD=1 NODE_OPTIONS=${BUILD_NODE_OPTIONS}
+WORKDIR /go/src/github.com/mayswind/ezbookkeeping
+COPY . .
+RUN docker/frontend-build-pre-setup.sh && apk add --no-cache git
+RUN npm ci && npm run lint && npm run test && npm run build && chmod -R a+rX dist
+
+FROM ${BASE_IMAGE}
+USER 0:0
+RUN rm -rf /ezbookkeeping/public
+COPY --from=fe-builder --chown=1000:1000 /go/src/github.com/mayswind/ezbookkeeping/dist/ /ezbookkeeping/public/
+USER 1000:1000
+RUN test -r /ezbookkeeping/public/sw.js

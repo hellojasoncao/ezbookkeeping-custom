@@ -1,0 +1,521 @@
+diff --git a/src/stores/transaction.ts b/src/stores/transaction.ts
+index 765df98..21081ae 100644
+--- a/src/stores/transaction.ts
++++ b/src/stores/transaction.ts
+@@ -989,7 +989,10 @@ export const useTransactionsStore = defineStore('transactions', () => {
+         };
+     }
+ 
+-    function loadTransactions({ reload, force, count, page, mustHavePictures, withCount, withPictures, autoExpand, defaultCurrency }: { reload?: boolean, force?: boolean, count?: number, page?: number, mustHavePictures?: boolean, withCount?: boolean, withPictures?: boolean, autoExpand: boolean, defaultCurrency: string }): Promise<TransactionListResult> {
++    let listGeneration = 0;
++
++    function loadTransactions({ reload, force, count, page, mustHavePictures, withCount, withPictures, autoExpand, defaultCurrency, valid }: { valid?: () => boolean, reload?: boolean, force?: boolean, count?: number, page?: number, mustHavePictures?: boolean, withCount?: boolean, withPictures?: boolean, autoExpand: boolean, defaultCurrency: string }): Promise<TransactionListResult> {
++        const generation = ++listGeneration;
+         let actualMaxTime = transactionsNextTimeId.value;
+ 
+         if (reload && transactionsFilter.value.maxTime > 0) {
+@@ -1016,6 +1019,10 @@ export const useTransactionsStore = defineStore('transactions', () => {
+                 matchMode: transactionsFilter.value.matchMode
+             }).then(response => {
+                 const data = response.data;
++                if (valid && (generation !== listGeneration || !valid() || !data?.success || !data.result)) {
++                    reject(new Error('Discarded foreground query'));
++                    return;
++                }
+ 
+                 if (!data || !data.success || !data.result) {
+                     if (reload) {
+@@ -1063,6 +1070,10 @@ export const useTransactionsStore = defineStore('transactions', () => {
+                     result: transactionPageWrapper
+                 });
+             }).catch(error => {
++                if (valid) {
++                    reject(error);
++                    return;
++                }
+                 logger.error('failed to load transaction list', error);
+ 
+                 if (reload) {
+@@ -1089,7 +1100,8 @@ export const useTransactionsStore = defineStore('transactions', () => {
+         });
+     }
+ 
+-    function loadMonthlyAllTransactions({ year, month, force, mustHavePictures, withPictures, autoExpand, defaultCurrency }: { year: number, month: number, force?: boolean, mustHavePictures?: boolean, withPictures?: boolean, autoExpand: boolean, defaultCurrency: string }): Promise<TransactionListResult> {
++    function loadMonthlyAllTransactions({ year, month, force, mustHavePictures, withPictures, autoExpand, defaultCurrency, valid }: { valid?: () => boolean, year: number, month: number, force?: boolean, mustHavePictures?: boolean, withPictures?: boolean, autoExpand: boolean, defaultCurrency: string }): Promise<TransactionListResult> {
++        const generation = ++listGeneration;
+         return new Promise((resolve, reject) => {
+             services.getAllTransactionsByMonth({
+                 year: year,
+@@ -1105,6 +1117,10 @@ export const useTransactionsStore = defineStore('transactions', () => {
+                 withPictures: !!withPictures
+             }).then(response => {
+                 const data = response.data;
++                if (valid && (generation !== listGeneration || !valid() || !data?.success || !data.result)) {
++                    reject(new Error('Discarded foreground query'));
++                    return;
++                }
+ 
+                 if (!data || !data.success || !data.result) {
+                     loadTransactionList({
+@@ -1147,6 +1163,10 @@ export const useTransactionsStore = defineStore('transactions', () => {
+                     result: transactionPageWrapper
+                 });
+             }).catch(error => {
++                if (valid) {
++                    reject(error);
++                    return;
++                }
+                 logger.error('failed to load monthly all transaction list', error);
+ 
+                 loadTransactionList({
+diff --git a/src/views/desktop/HomePage.vue b/src/views/desktop/HomePage.vue
+index d8838ce..a393dfe 100644
+--- a/src/views/desktop/HomePage.vue
++++ b/src/views/desktop/HomePage.vue
+@@ -7,6 +7,7 @@
+ </template>
+ 
+ <script setup lang="ts">
++import { useForegroundRefresh, settle } from '@/lib/foregroundRefresh.ts';
+ import OverviewDashboard from './overview/OverviewDashboard.vue';
+ 
+ import { ref, computed } from 'vue';
+@@ -60,9 +61,7 @@ function clearShareImageCache(): void {
+     });
+ }
+ 
+-function reload(force: boolean): void {
+-    loadingOverview.value = true;
+-
++function reloadOverviewData(force: boolean): Promise<unknown>[] {
+     const requirements: PartialRecord<OverviewWidgetDataRequirement, boolean> = getOverviewDataRequirements(layout.value, DESKTOP_OVERVIEW_WIDGET_DEFINITIONS);
+     const promises: Promise<unknown>[] = [
+         accountsStore.loadAllAccounts({ force: false }),
+@@ -119,6 +118,18 @@ function reload(force: boolean): void {
+         }));
+     }
+ 
++    return promises;
++}
++
++useForegroundRefresh({
++    ready: () => !loadingOverview.value,
++    refresh: () => settle(reloadOverviewData(false))
++});
++
++function reload(force: boolean): void {
++    loadingOverview.value = true;
++
++    const promises = reloadOverviewData(force);
+     Promise.all(promises).then(() => {
+         loadingOverview.value = false;
+ 
+diff --git a/src/views/desktop/accounts/ListPage.vue b/src/views/desktop/accounts/ListPage.vue
+index 210d5c8..7791858 100644
+--- a/src/views/desktop/accounts/ListPage.vue
++++ b/src/views/desktop/accounts/ListPage.vue
+@@ -336,6 +336,7 @@
+ </template>
+ 
+ <script setup lang="ts">
++import { useForegroundRefresh } from '@/lib/foregroundRefresh.ts';
+ import ConfirmDialog from '@/components/desktop/ConfirmDialog.vue';
+ import EditDialog from './list/dialogs/EditDialog.vue';
+ import ReconciliationStatementDialog from './list/dialogs/ReconciliationStatementDialog.vue';
+@@ -470,6 +471,21 @@ const activeAccountCategoryVisibleAccountCount = computed<number>(() => {
+     return visibleCount;
+ });
+ 
++function ensureSelections(): void {
++    if (allAccounts.value) {
++        for (const account of allAccounts.value) {
++            if (account.type === AccountType.MultiSubAccounts.type && !(account.id in activeSubAccount.value)) {
++                activeSubAccount.value[account.id] = '';
++            }
++        }
++    }
++}
++
++useForegroundRefresh({
++    ready: () => !loading.value && !displayOrderModified.value,
++    refresh: ensureSelections
++});
++
+ function reload(force: boolean): void {
+     loading.value = true;
+ 
+@@ -479,13 +495,7 @@ function reload(force: boolean): void {
+         loading.value = false;
+         displayOrderModified.value = false;
+ 
+-        if (allAccounts.value) {
+-            for (const account of allAccounts.value) {
+-                if (account.type === AccountType.MultiSubAccounts.type && !activeSubAccount.value[account.id]) {
+-                    activeSubAccount.value[account.id] = '';
+-                }
+-            }
+-        }
++        ensureSelections();
+ 
+         if (force) {
+             desktopPageStore.addToast('Account list has been updated');
+diff --git a/src/views/desktop/transactions/ListPage.vue b/src/views/desktop/transactions/ListPage.vue
+index 5d492d4..76e6b10 100644
+--- a/src/views/desktop/transactions/ListPage.vue
++++ b/src/views/desktop/transactions/ListPage.vue
+@@ -720,6 +720,7 @@
+ </template>
+ 
+ <script setup lang="ts">
++import { useForegroundRefresh } from '@/lib/foregroundRefresh.ts';
+ import { VMenu } from 'vuetify/components/VMenu';
+ import PaginationButtons from '@/components/desktop/PaginationButtons.vue';
+ import EditDialog from './list/dialogs/EditDialog.vue';
+@@ -1243,6 +1244,50 @@ function init(initProps: TransactionListProps): void {
+     });
+ }
+ 
++function queryList(force: boolean, isGalleryMode: boolean, page: number, valid?: () => boolean) {
++    if (queryMonthlyData.value) {
++        const currentMonthMinDate = parseDateTimeFromUnixTime(query.value.minTime);
++        const currentYear = currentMonthMinDate.getGregorianCalendarYear();
++        const currentMonth = currentMonthMinDate.getGregorianCalendarMonth();
++        return transactionsStore.loadMonthlyAllTransactions({
++            force: force,
++            valid,
++            year: currentYear,
++            month: currentMonth,
++            mustHavePictures: isGalleryMode,
++            withPictures: isGalleryMode || showPictureIndicatorInTransactionListPage.value,
++            autoExpand: true,
++            defaultCurrency: selectedAccountDefaultCurrency.value
++        });
++    } else {
++        return transactionsStore.loadTransactions({
++            force: force,
++            valid,
++            reload: true,
++            count: countPerPage.value,
++            page: page,
++            mustHavePictures: isGalleryMode,
++            withCount: !!valid || page <= 1,
++            withPictures: isGalleryMode || showPictureIndicatorInTransactionListPage.value,
++            autoExpand: true,
++            defaultCurrency: selectedAccountDefaultCurrency.value
++        });
++    }
++}
++
++useForegroundRefresh({
++    ready: () => !loading.value && !exportingData.value && !showFilterAccountDialog.value &&
++        !showFilterCategoryDialog.value && !showFilterTagDialog.value && !showCustomDateRangeDialog.value &&
++        !showCustomMonthDialog.value && window.scrollY <= 0,
++    refresh: async valid => {
++        const gallery = pageType.value === TransactionListPageType.Gallery.type;
++        const data = await queryList(false, gallery, currentPage.value, valid);
++        if (!valid()) return;
++        currentPageTransactions.value = data.result?.items ?? [];
++        totalCount.value = data.result?.totalCount ?? 1;
++    }
++});
++
+ function reload(force: boolean, init: boolean): void {
+     loading.value = true;
+ 
+@@ -1261,33 +1306,7 @@ function reload(force: boolean, init: boolean): void {
+             }
+         }
+ 
+-        if (queryMonthlyData.value) {
+-            const currentMonthMinDate = parseDateTimeFromUnixTime(query.value.minTime);
+-            const currentYear = currentMonthMinDate.getGregorianCalendarYear();
+-            const currentMonth = currentMonthMinDate.getGregorianCalendarMonth();
+-
+-            return transactionsStore.loadMonthlyAllTransactions({
+-                force: force,
+-                year: currentYear,
+-                month: currentMonth,
+-                mustHavePictures: isGalleryMode,
+-                withPictures: isGalleryMode || showPictureIndicatorInTransactionListPage.value,
+-                autoExpand: true,
+-                defaultCurrency: selectedAccountDefaultCurrency.value
+-            });
+-        } else {
+-            return transactionsStore.loadTransactions({
+-                force: force,
+-                reload: true,
+-                count: countPerPage.value,
+-                page: page,
+-                mustHavePictures: isGalleryMode,
+-                withCount: page <= 1,
+-                withPictures: isGalleryMode || showPictureIndicatorInTransactionListPage.value,
+-                autoExpand: true,
+-                defaultCurrency: selectedAccountDefaultCurrency.value
+-            });
+-        }
++        return queryList(force, isGalleryMode, page);
+     }).then(data => {
+         loading.value = false;
+         currentPageTransactions.value = data && data.result && data.result.items && data.result.items.length ? data.result.items : [];
+diff --git a/src/views/mobile/HomePage.vue b/src/views/mobile/HomePage.vue
+index 8747501..303eaed 100644
+--- a/src/views/mobile/HomePage.vue
++++ b/src/views/mobile/HomePage.vue
+@@ -1,5 +1,5 @@
+ <template>
+-    <f7-page ptr @ptr:refresh="reload" @page:afterin="onPageAfterIn">
++    <f7-page ptr @ptr:refresh="reload" @page:afterin="onPageAfterIn" @page:beforeout="foreground.deactivate">
+         <f7-navbar>
+             <f7-nav-title :title="tt('global.app.title')"></f7-nav-title>
+         </f7-navbar>
+@@ -68,6 +68,7 @@
+ </template>
+ 
+ <script setup lang="ts">
++import { useForegroundRefresh, settle } from '@/lib/foregroundRefresh.ts';
+ import AIImageRecognitionSheet, { type AIImageRecognitionResult } from '@/components/mobile/AIImageRecognitionSheet.vue';
+ import OverviewDashboard from './overview/OverviewDashboard.vue';
+ 
+@@ -181,23 +182,35 @@ function init(): void {
+     }
+ }
+ 
++const reloading = ref(false);
++const foreground = useForegroundRefresh({
++    mobile: true,
++    ready: () => !reloading.value && !loading.value,
++    refresh: () => settle(reloadOverviewData(false))
++});
++
+ function reload(done?: () => void): void {
++    reloading.value = true;
++    const finish = () => {
++        reloading.value = false;
++        done?.();
++    };
+     const force = !!done;
+     const promises: Promise<unknown>[] = reloadOverviewData(force);
+ 
+     if (promises.length < 1) {
+-        done?.();
++        finish();
+         return;
+     }
+ 
+     Promise.all(promises).then(() => {
+-        done?.();
++        finish();
+ 
+         if (force) {
+             showToast('Data has been updated');
+         }
+     }).catch(error => {
+-        done?.();
++        finish();
+ 
+         if (!error.processed) {
+             showToast(error.message || error);
+@@ -349,6 +362,7 @@ function onNavigate(type: MobileOverviewWidgetNavigationType, path?: string): vo
+ }
+ 
+ function onPageAfterIn(): void {
++    foreground.activate();
+     if (!loading.value) {
+         reload();
+     }
+diff --git a/src/views/mobile/accounts/ListPage.vue b/src/views/mobile/accounts/ListPage.vue
+index ec168cb..bc99603 100644
+--- a/src/views/mobile/accounts/ListPage.vue
++++ b/src/views/mobile/accounts/ListPage.vue
+@@ -1,5 +1,5 @@
+ <template>
+-    <f7-page :ptr="!sortable" @ptr:refresh="reload" @page:afterin="onPageAfterIn">
++    <f7-page :ptr="!sortable" @ptr:refresh="reload" @page:afterin="onPageAfterIn" @page:beforeout="foreground.deactivate">
+         <f7-navbar>
+             <f7-nav-left :class="{ 'disabled': loading }" :back-link="tt('Back')" v-if="!sortable"></f7-nav-left>
+             <f7-nav-left v-else-if="sortable">
+@@ -230,6 +230,7 @@
+ </template>
+ 
+ <script setup lang="ts">
++import { useForegroundRefresh } from '@/lib/foregroundRefresh.ts';
+ import AssetSummaryWidget from '@/views/mobile/overview/widgets/AssetSummaryWidget.vue';
+ 
+ import { ref, computed } from 'vue';
+@@ -341,24 +342,36 @@ function init(): void {
+     });
+ }
+ 
++const reloading = ref(false);
++const foreground = useForegroundRefresh({
++    mobile: true,
++    ready: () => !reloading.value && !loading.value && !displayOrderModified.value && !sortable.value && !displayOrderSaving.value && !updatingLastReconciledTime.value,
++    refresh: () => undefined
++});
++
+ function reload(done?: () => void): void {
+     if (sortable.value) {
+         done?.();
+         return;
+     }
+ 
++    reloading.value = true;
++    const finish = () => {
++        reloading.value = false;
++        done?.();
++    };
+     const force = !!done;
+ 
+     accountsStore.loadAllAccounts({
+         force: force
+     }).then(() => {
+-        done?.();
++        finish();
+ 
+         if (force) {
+             showToast('Account list has been updated');
+         }
+     }).catch(error => {
+-        done?.();
++        finish();
+ 
+         if (!error.processed) {
+             showToast(error.message || error);
+@@ -617,6 +630,7 @@ function onSort(event: { el: { id: string }; from: number; to: number }): void {
+ }
+ 
+ function onPageAfterIn(): void {
++    foreground.activate();
+     if (accountsStore.accountListStateInvalid && !loading.value) {
+         reload();
+     }
+diff --git a/src/views/mobile/transactions/ListPage.vue b/src/views/mobile/transactions/ListPage.vue
+index d393dd5..35b18fc 100644
+--- a/src/views/mobile/transactions/ListPage.vue
++++ b/src/views/mobile/transactions/ListPage.vue
+@@ -5,7 +5,7 @@
+              :infinite-distance="600"
+              :with-subnavbar="showSearchbar"
+              @ptr:refresh="reload"
+-             @page:afterin="onPageAfterIn"
++             @page:afterin="onPageAfterIn" @page:beforeout="foreground.deactivate"
+              @infinite="loadMore(true)">
+         <f7-navbar>
+             <f7-nav-left :class="{ 'disabled': loading }" :back-link="tt('Back')"></f7-nav-left>
+@@ -648,6 +648,7 @@
+ </template>
+ 
+ <script setup lang="ts">
++import { useForegroundRefresh } from '@/lib/foregroundRefresh.ts';
+ import { ref, computed, nextTick, onMounted, onUnmounted } from 'vue';
+ import type { Router } from 'framework7/types';
+ 
+@@ -1024,7 +1025,56 @@ function init(): void {
+     reload();
+ }
+ 
++function queryList(force: boolean, isGalleryMode: boolean, valid?: () => boolean) {
++    if (queryMonthlyData.value) {
++        const currentMonthMinDate = parseDateTimeFromUnixTime(query.value.minTime);
++        const currentYear = currentMonthMinDate.getGregorianCalendarYear();
++        const currentMonth = currentMonthMinDate.getGregorianCalendarMonth();
++        return transactionsStore.loadMonthlyAllTransactions({
++            force: force,
++            valid,
++            year: currentYear,
++            month: currentMonth,
++            mustHavePictures: isGalleryMode,
++            withPictures: isGalleryMode || showPictureIndicatorInTransactionListPage.value,
++            autoExpand: true,
++            defaultCurrency: selectedAccountDefaultCurrency.value
++        });
++    } else {
++        return transactionsStore.loadTransactions({
++            force: force,
++            valid,
++            reload: true,
++            mustHavePictures: isGalleryMode,
++            withPictures: isGalleryMode || showPictureIndicatorInTransactionListPage.value,
++            autoExpand: true,
++            defaultCurrency: selectedAccountDefaultCurrency.value
++        });
++    }
++}
++
++const reloading = ref(false);
++const foreground = useForegroundRefresh({
++    mobile: true,
++    ready: () => !reloading.value && !loading.value && !loadingMore.value &&
++        !showCustomDateRangeSheet.value && !showCustomMonthSheet.value && !showDeleteActionSheet.value &&
++        (document.querySelector('.page-current > .page-content')?.scrollTop ?? 1) <= 0,
++    refresh: async valid => {
++        const gallery = pageType.value === TransactionListPageType.Gallery.type;
++        await queryList(false, gallery, valid);
++        if (!valid()) return;
++        transactionInvisibleYearMonths.value = {};
++        transactionYearMonthListHeights.value = {};
++        await setTransactionMonthListHeights(true);
++    }
++});
++
+ function reload(done?: () => void): void {
++    reloading.value = true;
++    const finish = () => {
++        reloading.value = false;
++        done?.();
++    };
+     const force = !!done;
+ 
+     if (!done) {
+@@ -1041,32 +1091,9 @@ function reload(done?: () => void): void {
+         transactionCategoriesStore.loadAllCategories({ force: false }),
+         transactionTagsStore.loadAllTags({ force: false })
+     ]).then(() => {
+-        if (queryMonthlyData.value) {
+-            const currentMonthMinDate = parseDateTimeFromUnixTime(query.value.minTime);
+-            const currentYear = currentMonthMinDate.getGregorianCalendarYear();
+-            const currentMonth = currentMonthMinDate.getGregorianCalendarMonth();
+-
+-            return transactionsStore.loadMonthlyAllTransactions({
+-                force: force,
+-                year: currentYear,
+-                month: currentMonth,
+-                mustHavePictures: isGalleryMode,
+-                withPictures: isGalleryMode || showPictureIndicatorInTransactionListPage.value,
+-                autoExpand: true,
+-                defaultCurrency: selectedAccountDefaultCurrency.value
+-            });
+-        } else {
+-            return transactionsStore.loadTransactions({
+-                force: force,
+-                reload: true,
+-                mustHavePictures: isGalleryMode,
+-                withPictures: isGalleryMode || showPictureIndicatorInTransactionListPage.value,
+-                autoExpand: true,
+-                defaultCurrency: selectedAccountDefaultCurrency.value
+-            });
+-        }
++        return queryList(force, isGalleryMode);
+     }).then(data => {
+-        done?.();
++        finish();
+ 
+         if (force) {
+             showToast(data.isUpToDate ? 'Data is up to date' : 'Data has been updated');
+@@ -1079,7 +1106,7 @@ function reload(done?: () => void): void {
+             loading.value = false;
+         }
+ 
+-        done?.();
++        finish();
+ 
+         if (!error.processed) {
+             if (!done) {
+@@ -1540,6 +1567,7 @@ function onCategoryPopoverOpen(event: { $el: Framework7Dom }): void {
+ }
+ 
+ function onPageAfterIn(): void {
++    foreground.activate();
+     if (transactionsStore.transactionListStateInvalid && !loading.value) {
+         reload();
+     }
